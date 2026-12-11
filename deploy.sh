@@ -588,14 +588,26 @@ exec "${node_bin}" dist/index.js
 STARTEOF
   chmod +x "${APP_DIR}/start.sh"
 
-  # 启动服务：systemd 单头管理（2026-10-25 改造）
-  # 背景：旧版以 nohup start.sh 后台进程 + PID 文件管理，githook 超时强杀 deploy.sh
-  #       进程树时 nohup 实例漏杀成孤儿、霸占端口，引发 systemd crash loop（2026-10-25 事故）。
-  #       现改为全部由 systemd 管理：deploy.sh 只负责 systemctl restart + 健康检查。
-  sudo systemctl unmask ireader.service 2>/dev/null || true
-  sudo systemctl enable ireader.service >/dev/null 2>&1 || true
-  log "通过 systemd 启动 ireader..."
-  sudo systemctl restart ireader.service
+  # 启动服务：Linux 且 systemd 可用时走 systemd；macOS 等环境走「start.sh 后台进程 + PID 文件」。
+  # 2026-12-11 修复：此前注释声称跨平台，实现却只有 systemd，macOS 上 deploy.sh 必然
+  # 因 `sudo systemctl` 失败而整体退出（set -e），导致自动部署永远卡在启动这一步。
+  local use_systemd=0
+  if [ "$(uname -s)" = "Linux" ] && command -v systemctl >/dev/null 2>&1; then
+    use_systemd=1
+  fi
+
+  if [ "${use_systemd}" = "1" ]; then
+    sudo systemctl unmask ireader.service 2>/dev/null || true
+    sudo systemctl enable ireader.service >/dev/null 2>&1 || true
+    log "通过 systemd 启动 ireader..."
+    sudo systemctl restart ireader.service
+  else
+    log "非 systemd 环境，通过 start.sh 后台进程启动..."
+    rm -f "${PID_FILE}"
+    nohup bash "${APP_DIR}/start.sh" >> "${LOGS_DIR}/app.log" 2>&1 &
+    echo $! > "${PID_FILE}"
+    log "已启动 (PID: $(cat "${PID_FILE}"))"
+  fi
 
   # 健康检查（轮询 /api/health，最长 60 秒）
   local max_retries=30
@@ -603,17 +615,31 @@ STARTEOF
   while [ "${retry}" -lt "${max_retries}" ]; do
     if curl -s --max-time 2 "http://127.0.0.1:${PORT}/api/health" 2>/dev/null | grep -q '"ok"\|"status":"ok"\|"success":true'; then
       local main_pid
-      main_pid="$(systemctl show -p MainPID --value ireader.service 2>/dev/null || echo '?')"
-      log "健康检查通过 ✓ (systemd MainPID: ${main_pid})"
+      if [ "${use_systemd}" = "1" ]; then
+        main_pid="$(systemctl show -p MainPID --value ireader.service 2>/dev/null || echo '?')"
+      else
+        main_pid="$(cat "${PID_FILE}" 2>/dev/null || echo '?')"
+      fi
+      log "健康检查通过 ✓ (MainPID: ${main_pid})"
       return 0
     fi
-    # 服务启动失败（如端口冲突）时 systemd 会进入 auto-restart，主动报错退出以便排查
-    if ! systemctl is-active --quiet ireader.service 2>/dev/null; then
+    # 进程已退出（如端口冲突/启动报错）时主动报错退出，不空等 60 秒
+    if [ "${use_systemd}" = "1" ]; then
       # restart 后极短时间内可能显示 activating，稍候再判一次
-      sleep 2
       if ! systemctl is-active --quiet ireader.service 2>/dev/null; then
-        log "❌ ireader.service 未处于运行状态 (state: $(systemctl is-active ireader.service 2>/dev/null)):"
-        journalctl -u ireader --no-pager -n 15 2>/dev/null || true
+        sleep 2
+        if ! systemctl is-active --quiet ireader.service 2>/dev/null; then
+          log "❌ ireader.service 未处于运行状态 (state: $(systemctl is-active ireader.service 2>/dev/null)):"
+          journalctl -u ireader --no-pager -n 15 2>/dev/null || true
+          return 1
+        fi
+      fi
+    else
+      local pid
+      pid="$(cat "${PID_FILE}" 2>/dev/null || echo '')"
+      if [ -n "${pid}" ] && ! kill -0 "${pid}" 2>/dev/null; then
+        log "❌ 服务进程已退出 (PID: ${pid})，最近日志:"
+        tail -20 "${LOGS_DIR}/app.log" 2>/dev/null || true
         return 1
       fi
     fi
@@ -622,7 +648,9 @@ STARTEOF
   done
 
   log "⚠️  健康检查未通过（60s），请检查:"
-  journalctl -u ireader --no-pager -n 20 2>/dev/null || true
+  if [ "${use_systemd}" = "1" ]; then
+    journalctl -u ireader --no-pager -n 20 2>/dev/null || true
+  fi
   tail -20 "${LOGS_DIR}/app.log" 2>/dev/null || true
   return 1
 }
@@ -749,12 +777,21 @@ main() {
         echo " 部署目录:  ${DEPLOY_DIR}"
         echo " 数据目录:  ${DATA_DIR}"
         echo " 日志文件:  ${LOGS_DIR}/app.log"
-        echo " 服务管理:  sudo systemctl {start|stop|restart|status} ireader"
-        echo "------------------------------------------"
-        echo " 管理命令:"
-        echo "  停止服务:  sudo systemctl stop ireader"
-        echo "  启动服务:  sudo systemctl start ireader"
-        echo "  查看日志:  journalctl -u ireader -f"
+        if [ "$(uname -s)" = "Linux" ] && command -v systemctl >/dev/null 2>&1; then
+          echo " 服务管理:  sudo systemctl {start|stop|restart|status} ireader"
+          echo "------------------------------------------"
+          echo " 管理命令:"
+          echo "  停止服务:  sudo systemctl stop ireader"
+          echo "  启动服务:  sudo systemctl start ireader"
+          echo "  查看日志:  journalctl -u ireader -f"
+        else
+          echo " 服务管理:  ${APP_DIR}/start.sh（后台进程，PID 文件 ${PID_FILE}）"
+          echo "------------------------------------------"
+          echo " 管理命令:"
+          echo "  停止服务:  kill \$(cat ${PID_FILE})"
+          echo "  启动服务:  nohup bash ${APP_DIR}/start.sh >> ${LOGS_DIR}/app.log 2>&1 &"
+          echo "  查看日志:  tail -f ${LOGS_DIR}/app.log"
+        fi
         echo "  重新部署:  cd ${SOURCE_DIR} && ./deploy.sh"
         echo "  清理部署:  cd ${SOURCE_DIR} && ./deploy.sh --clean"
         echo "=========================================="
